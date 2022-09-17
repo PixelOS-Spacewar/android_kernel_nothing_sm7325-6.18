@@ -6,6 +6,7 @@
 #include <linux/module.h>
 #include <linux/of.h>
 #include <linux/platform_device.h>
+#include <linux/slab.h>
 #include <linux/pinctrl/pinctrl.h>
 
 #include "pinctrl-msm.h"
@@ -1810,6 +1811,8 @@ static const struct msm_pingroup yupik_groups[] = {
 static const int yupik_reserved_gpios[] = {
 	32, 33, 48, 49, 50, 51, 56, 57, 58, 59, -1
 };
+static const int spacewar_reserved_gpios[] = { 32, 33, -1 };
+
 static struct pinctrl_qup yupik_qup_regs[] = {
 	QUP_I3C(0, QUP_I3C_0_MODE_OFFSET),
 	QUP_I3C(1, QUP_I3C_1_MODE_OFFSET),
@@ -1870,9 +1873,19 @@ static void yupik_pinctrl_config_mpm_wake_disable_gpios(void)
 
 static int yupik_pinctrl_probe(struct platform_device *pdev)
 {
+	const struct msm_pinctrl_soc_data *soc = &yupik_pinctrl;
+	struct msm_pinctrl_soc_data *data;
 	int ret;
 
-	ret = msm_pinctrl_probe(pdev, &yupik_pinctrl);
+	if (of_device_is_compatible(pdev->dev.of_node, "nothing,spacewar-tlmm")) {
+		data = devm_kmemdup(&pdev->dev, soc, sizeof(*data), GFP_KERNEL);
+		if (!data)
+			return -ENOMEM;
+		data->reserved_gpios = spacewar_reserved_gpios;
+		soc = data;
+	}
+
+	ret = msm_pinctrl_probe(pdev, soc);
 	if (ret)
 		return ret;
 
