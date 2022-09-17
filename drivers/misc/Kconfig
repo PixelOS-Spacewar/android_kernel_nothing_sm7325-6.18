@@ -713,4 +713,11 @@ source "drivers/misc/sx937x/Kconfig"
 
 source "drivers/misc/awinic/Kconfig"
 
+config NT_SECURE_STATE
+	bool "Spacewar secure fuse state"
+	depends on ARCH_SPACEWAR && PROC_FS
+	help
+	  Expose the bootloader's secure fuse flag in /proc/secure_state for
+	  the Spacewar Android FastRPC initialization script.
+
 endmenu
