@@ -7946,6 +7946,34 @@ static struct snd_soc_dai_link msm_lahaina_dai_links[
 			ARRAY_SIZE(msm_afe_rxtx_lb_be_dai_link) +
 			ARRAY_SIZE(msm_wcn_btfm_be_dai_links)];
 
+static int msm_spacewar_configure_amp(struct snd_soc_card *card)
+{
+	static const struct snd_soc_dai_link_component codecs[] = {
+		COMP_CODEC("tfa98xx-left", "tfa98xx-aif-1-34"),
+		COMP_CODEC("tfa98xx-right", "tfa98xx-aif-1-35"),
+	};
+	struct snd_soc_dai_link *link;
+	int i;
+
+	if (!IS_ENABLED(CONFIG_SND_SOC_TFA98XX) ||
+	    !of_property_read_bool(card->dev->of_node, "qcom,tfa98xx-supported"))
+		return 0;
+
+	for (i = 0; i < card->num_links; i++) {
+		link = &card->dai_link[i];
+		if (link->id != MSM_BACKEND_DAI_PRI_MI2S_RX)
+			continue;
+
+		link->codecs = devm_kmemdup(card->dev, codecs, sizeof(codecs), GFP_KERNEL);
+		if (!link->codecs)
+			return -ENOMEM;
+		link->num_codecs = ARRAY_SIZE(codecs);
+		return 0;
+	}
+
+	return -EINVAL;
+}
+
 static int msm_populate_dai_link_component_of_node(
 					struct snd_soc_card *card)
 {
@@ -8411,7 +8439,8 @@ static struct snd_soc_card *populate_snd_card_dailinks(struct device *dev)
                                 total_links +=
                                         ARRAY_SIZE(msm_mi2s_stereo_aw882xx_dai_links);
 #endif
-			} else if (cirrus_franklin_max_devs) {
+			} else if (cirrus_franklin_max_devs ||
+				   of_property_read_bool(dev->of_node, "qcom,tfa98xx-supported")) {
 				memcpy(msm_lahaina_dai_links + total_links,
 					msm_mi2s_be_dai_links,
 					sizeof(msm_mi2s_be_dai_links));
@@ -9470,6 +9499,10 @@ static int msm_asoc_machine_probe(struct platform_device *pdev)
 			__func__, ret);
 		goto err;
 	}
+
+	ret = msm_spacewar_configure_amp(card);
+	if (ret)
+		goto err;
 
 	ret = msm_populate_dai_link_component_of_node(card);
 	if (ret) {

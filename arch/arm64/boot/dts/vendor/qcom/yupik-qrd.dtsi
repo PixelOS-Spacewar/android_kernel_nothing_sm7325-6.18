@@ -1183,10 +1183,11 @@
 
 	asoc-codec  = <&stub_codec>, <&bolero>,
 		      <&wcd938x_codec>, <&swr_haptics>,
-		      <&ext_disp_audio_codec>;
+		      <&ext_disp_audio_codec>, <&tfa98xx_left>, <&tfa98xx_right>;
 	asoc-codec-names = "msm-stub-codec.1", "bolero_codec",
 			   "wcd938x_codec", "swr-haptics",
-			   "msm-ext-disp-audio-codec-rx";
+			   "msm-ext-disp-audio-codec-rx", "tfa98xx-left", "tfa98xx-right";
+	qcom,tfa98xx-supported;
 	qcom,wsa-max-devs = <0>;
 	qcom,msm_audio_ssr_devs = <&audio_apr>, <&q6core>, <&lpi_tlmm>,
 				  <&bolero>;
@@ -1324,13 +1325,13 @@
 
 &qupv3_se2_i2c {
 	status = "okay";
-	tfa98xx@34 {
+	tfa98xx_left: tfa98xx@34 {
 		compatible = "tfa,tfa98xx";
 		reg = <0x34>;
 		reset-gpio = <&tlmm 101 0>;
 	};
 
-	tfa98xx@35 {
+	tfa98xx_right: tfa98xx@35 {
 		compatible = "tfa,tfa98xx";
 		reg = <0x35>;
 	};
