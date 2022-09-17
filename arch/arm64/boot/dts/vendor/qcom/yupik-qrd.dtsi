@@ -999,6 +999,7 @@
 };
 
 &pm8350b_haptics {
+	nothing,richtap;
 	nvmem-cell-names = "hap_cl_brake";
 	nvmem-cells = <&hap_cl_brake>;
 	nvmem-names = "hap_cfg_sdam";

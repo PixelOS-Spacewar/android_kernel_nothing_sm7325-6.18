@@ -18,6 +18,9 @@
 #include <linux/jiffies.h>
 #include <linux/kernel.h>
 #include <linux/module.h>
+#include <linux/kref.h>
+#include <linux/miscdevice.h>
+#include <linux/mm.h>
 #include <linux/nvmem-consumer.h>
 #include <linux/of.h>
 #include <linux/of_address.h>
@@ -587,6 +590,7 @@ struct haptics_play_info {
 struct haptics_hw_config {
 	struct brake_cfg	brake;
 	u32			vmax_mv;
+	u32			calibration_vmax_mv;
 	u32			t_lra_us;
 	u32			cl_t_lra_us;
 	u32			lra_min_mohms;
@@ -608,7 +612,12 @@ struct custom_fifo_data {
 	u8	*data;
 };
 
+struct haptics_richtap;
+
 struct haptics_chip {
+	struct haptics_richtap		*richtap;
+	bool				richtap_playing;
+	bool				richtap_streaming;
 	struct device			*dev;
 	struct regmap			*regmap;
 	struct input_dev		*input_dev;
@@ -2495,6 +2504,10 @@ static int haptics_load_custom_effect(struct haptics_chip *chip,
 	}
 
 	mutex_lock(&chip->play.lock);
+	if (atomic_read(&play->fifo_status.is_busy)) {
+		rc = -EBUSY;
+		goto unlock;
+	}
 	fifo->period_per_s = rc;
 	/*
 	 * Before allocating samples buffer, free the old sample
@@ -2704,6 +2717,10 @@ static int haptics_stop_fifo_play(struct haptics_chip *chip)
 	chip->custom_effect->fifo->samples = NULL;
 
 	atomic_set(&chip->play.fifo_status.is_busy, 0);
+	if (chip->richtap_playing)
+		haptics_enable_hpwr_vreg(chip, false);
+	chip->richtap_playing = false;
+	chip->richtap_streaming = false;
 
 	/*
 	 * All other playing modes would use AUTO mode RC
@@ -3388,6 +3405,409 @@ static int haptics_hw_init(struct haptics_chip *chip)
 	return haptics_init_fifo_memory(chip);
 }
 
+/* The 64-bit Android HAL expects 16 packed slots in a four-page mapping. */
+#define RICHTAP_SLOTS		16
+#define RICHTAP_SAMPLES		1000
+#define RICHTAP_MAP_SIZE		(4 * PAGE_SIZE)
+#define RICHTAP_VALID		0x55
+#define RICHTAP_FINISHED	0xaa
+#define RICHTAP_INVALID		0xff
+
+#define RICHTAP_GET_HWINFO	_IO(0x52, 0x03)
+#define RICHTAP_SET_GAIN	_IO(0x52, 0x05)
+#define RICHTAP_OFF		_IO(0x52, 0x06)
+#define RICHTAP_RTP		_IO(0x52, 0x09)
+#define RICHTAP_STREAM		_IO(0x52, 0x0a)
+#define RICHTAP_GET_F0		_IO(0x52, 0x11)
+#define RICHTAP_STOP		_IO(0x52, 0x12)
+#define RICHTAP_UPDATE_F0	_IO(0x52, 0x13)
+
+struct richtap_slot {
+	u8 status;
+	u8 bit;
+	s16 length;
+	u32 reserved;
+	u64 unused_kernel_pointer;
+	u64 userspace_link;
+	u8 samples[RICHTAP_SAMPLES];
+} __packed __aligned(4);
+
+struct haptics_richtap {
+	struct miscdevice misc;
+	struct delayed_work stream_work;
+	unsigned long stream_deadline;
+	bool stream_pending;
+	struct kref ref;
+	struct mutex lock;
+	struct haptics_chip *chip;
+	struct richtap_slot *ring;
+	u32 index;
+	u32 offset;
+	u32 gain;
+	int slot_len;
+	bool opened;
+};
+
+static void richtap_free(struct kref *ref)
+{
+	struct haptics_richtap *rt = container_of(ref, struct haptics_richtap, ref);
+
+	vfree(rt->ring);
+	kfree(rt);
+}
+
+/* Called with play.lock held. The mapped link fields are never used. */
+static void richtap_refill(struct haptics_chip *chip)
+{
+	struct haptics_richtap *rt = chip->richtap;
+	struct richtap_slot *slot = &rt->ring[rt->index];
+	struct fifo_play_status *status = &chip->play.fifo_status;
+	int available, length, count;
+
+	if (smp_load_acquire(&slot->status) != RICHTAP_VALID)
+		goto drain;
+	length = rt->slot_len ?: READ_ONCE(slot->length);
+	if (length <= 0 || length > RICHTAP_SAMPLES || rt->offset >= length)
+		goto drain;
+
+	available = haptics_get_available_fifo_memory(chip);
+	if (available < 0)
+		goto drain;
+	count = min_t(int, length - rt->offset, available);
+	count = round_down(count, HAP_PTN_FIFO_DIN_NUM);
+	if (!count && available < length - rt->offset)
+		return;
+	if (available >= ALIGN(length - rt->offset, HAP_PTN_FIFO_DIN_NUM))
+		count = length - rt->offset;
+	if (!count)
+		return;
+
+	if (haptics_update_fifo_samples(chip, slot->samples + rt->offset, count, true))
+		goto drain;
+	rt->offset += count;
+	rt->slot_len = length;
+	if (rt->offset == length) {
+		smp_store_release(&slot->status, RICHTAP_INVALID);
+		rt->index = (rt->index + 1) % RICHTAP_SLOTS;
+		rt->offset = 0;
+		rt->slot_len = 0;
+	}
+	return;
+
+drain:
+	chip->richtap_streaming = false;
+	atomic_set(&status->written_done, 1);
+	haptics_set_fifo_empty_threshold(chip, 0);
+	if (haptics_get_available_fifo_memory(chip) == get_max_fifo_samples(chip))
+		haptics_stop_fifo_play(chip);
+}
+
+static int richtap_start(struct haptics_chip *chip, u8 *samples,
+			 unsigned int length, bool stream)
+{
+	struct haptics_richtap *rt = chip->richtap;
+	struct haptics_play_info *play = &chip->play;
+	struct fifo_cfg *fifo = chip->custom_effect->fifo;
+	int ret;
+
+	mutex_lock(&play->lock);
+	if (play->in_calibration || atomic_read(&play->fifo_status.is_busy)) {
+		ret = -EBUSY;
+		goto unlock;
+	}
+
+	kvfree(fifo->samples);
+	fifo->samples = kmemdup(samples, length, GFP_KERNEL);
+	if (!fifo->samples) {
+		ret = -ENOMEM;
+		goto unlock;
+	}
+	fifo->period_per_s = F_24KHZ;
+	fifo->num_s = length;
+	play->effect = chip->custom_effect;
+	play->brake = NULL;
+	play->pattern_src = FIFO;
+	play->vmax_mv = chip->config.vmax_mv * rt->gain / 128;
+
+	ret = haptics_set_vmax_mv(chip, play->vmax_mv);
+	if (ret)
+		goto free_samples;
+	if (chip->wa_flags & TOGGLE_EN_TO_FLUSH_FIFO) {
+		ret = haptics_toggle_module_enable(chip);
+		if (ret)
+			goto free_samples;
+	}
+	ret = haptics_enable_autores(chip, false);
+	if (ret)
+		goto free_samples;
+	ret = haptics_set_fifo(chip, fifo);
+	if (ret)
+		goto stop_fifo;
+
+	if (stream) {
+		rt->index = 0;
+		rt->offset = play->fifo_status.samples_written;
+		rt->slot_len = length;
+		if (rt->offset == length) {
+			smp_store_release(&rt->ring[0].status, RICHTAP_INVALID);
+			rt->index = 1;
+			rt->offset = 0;
+			rt->slot_len = 0;
+		}
+		chip->richtap_streaming = true;
+		atomic_set(&play->fifo_status.written_done, 0);
+		ret = haptics_set_fifo_empty_threshold(chip, chip->config.fifo_empty_thresh);
+		if (ret)
+			goto stop_fifo;
+	}
+
+	ret = haptics_enable_hpwr_vreg(chip, true);
+	if (!ret)
+		ret = haptics_enable_play(chip, true);
+	if (!ret) {
+		chip->richtap_playing = true;
+		goto unlock;
+	}
+
+stop_fifo:
+	haptics_stop_fifo_play(chip);
+	haptics_enable_hpwr_vreg(chip, false);
+free_samples:
+	kvfree(fifo->samples);
+	fifo->samples = NULL;
+unlock:
+	mutex_unlock(&play->lock);
+	return ret;
+}
+
+static void richtap_stop(struct haptics_richtap *rt)
+{
+	struct haptics_chip *chip = rt->chip;
+
+	rt->stream_pending = false;
+	cancel_delayed_work(&rt->stream_work);
+	if (!chip)
+		return;
+
+	mutex_lock(&chip->play.lock);
+	if (chip->richtap_playing) {
+		haptics_stop_fifo_play(chip);
+		haptics_enable_hpwr_vreg(chip, false);
+	}
+	mutex_unlock(&chip->play.lock);
+}
+
+static void richtap_stream_work(struct work_struct *work)
+{
+	struct haptics_richtap *rt = container_of(to_delayed_work(work),
+						 struct haptics_richtap, stream_work);
+	struct richtap_slot *first = rt->ring;
+	int length, ret;
+
+	mutex_lock(&rt->lock);
+	if (!rt->chip || !rt->stream_pending)
+		goto unlock;
+
+	if (smp_load_acquire(&first->status) != RICHTAP_VALID) {
+		if (time_before(jiffies, rt->stream_deadline)) {
+			schedule_delayed_work(&rt->stream_work, 1);
+			goto unlock;
+		}
+	} else {
+		length = READ_ONCE(first->length);
+		if (length > 0 && length <= RICHTAP_SAMPLES) {
+			ret = richtap_start(rt->chip, first->samples, length, true);
+			if (ret)
+				dev_dbg(rt->chip->dev, "RichTap stream start failed: %d\n", ret);
+		}
+	}
+
+	rt->stream_pending = false;
+unlock:
+	mutex_unlock(&rt->lock);
+}
+
+static long richtap_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
+{
+	struct haptics_richtap *rt = file->private_data;
+	void __user *user = (void __user *)arg;
+	struct haptics_chip *chip;
+	u8 *data;
+	u32 value, period;
+	int ret;
+
+	mutex_lock(&rt->lock);
+	chip = rt->chip;
+	if (!chip) {
+		ret = -ENODEV;
+		goto unlock;
+	}
+
+	ret = 0;
+	switch (cmd) {
+	case RICHTAP_GET_HWINFO:
+		value = 0x05;	/* AW8697 identifier expected by the HAL */
+		ret = put_user(value, (u32 __user *)user);
+		break;
+	case RICHTAP_GET_F0:
+		period = chip->config.cl_t_lra_us ?: chip->config.t_lra_us;
+		ret = period ? put_user(USEC_PER_SEC / period, (u32 __user *)user) : -EINVAL;
+		break;
+	case RICHTAP_SET_GAIN:
+		rt->gain = min(arg, 128UL);
+		mutex_lock(&chip->play.lock);
+		if (chip->richtap_playing) {
+			chip->play.vmax_mv = chip->config.vmax_mv * rt->gain / 128;
+			ret = haptics_set_vmax_mv(chip, chip->play.vmax_mv);
+		}
+		mutex_unlock(&chip->play.lock);
+		break;
+	case RICHTAP_RTP:
+		ret = get_user(value, (u32 __user *)user);
+		if (ret)
+			break;
+		if (!value || value > RICHTAP_SLOTS * RICHTAP_SAMPLES - sizeof(value)) {
+			ret = -EINVAL;
+			break;
+		}
+		data = memdup_user((u8 __user *)user + sizeof(value), value);
+		if (IS_ERR(data)) {
+			ret = PTR_ERR(data);
+			break;
+		}
+		richtap_stop(rt);
+		ret = richtap_start(chip, data, value, false);
+		kfree(data);
+		break;
+	case RICHTAP_STREAM:
+		richtap_stop(rt);
+		rt->stream_deadline = jiffies + msecs_to_jiffies(100);
+		rt->stream_pending = true;
+		schedule_delayed_work(&rt->stream_work, 0);
+		break;
+	case RICHTAP_STOP:
+	case RICHTAP_OFF:
+		richtap_stop(rt);
+		for (int i = 0; i < RICHTAP_SLOTS; i++)
+			smp_store_release(&rt->ring[i].status, RICHTAP_FINISHED);
+		break;
+	case RICHTAP_UPDATE_F0:
+		break;
+	default:
+		ret = -ENOTTY;
+	}
+unlock:
+	mutex_unlock(&rt->lock);
+	return ret;
+}
+
+static int richtap_mmap(struct file *file, struct vm_area_struct *vma)
+{
+	struct haptics_richtap *rt = file->private_data;
+
+	if (vma->vm_pgoff || vma->vm_end - vma->vm_start != RICHTAP_MAP_SIZE ||
+	    !(vma->vm_flags & VM_SHARED) || (vma->vm_flags & VM_EXEC))
+		return -EINVAL;
+
+	vm_flags_clear(vma, VM_MAYEXEC);
+	return remap_vmalloc_range(vma, rt->ring, 0);
+}
+
+static int richtap_open(struct inode *inode, struct file *file)
+{
+	struct miscdevice *misc = file->private_data;
+	struct haptics_richtap *rt = container_of(misc, struct haptics_richtap, misc);
+	int ret = 0;
+
+	mutex_lock(&rt->lock);
+	if (!rt->chip)
+		ret = -ENODEV;
+	else if (rt->opened)
+		ret = -EBUSY;
+	else {
+		rt->opened = true;
+		memset(rt->ring, 0, RICHTAP_MAP_SIZE);
+		kref_get(&rt->ref);
+		file->private_data = rt;
+	}
+	mutex_unlock(&rt->lock);
+	return ret;
+}
+
+static int richtap_release(struct inode *inode, struct file *file)
+{
+	struct haptics_richtap *rt = file->private_data;
+
+	mutex_lock(&rt->lock);
+	richtap_stop(rt);
+	rt->opened = false;
+	mutex_unlock(&rt->lock);
+	kref_put(&rt->ref, richtap_free);
+	return 0;
+}
+
+static const struct file_operations richtap_fops = {
+	.owner = THIS_MODULE,
+	.open = richtap_open,
+	.release = richtap_release,
+	.unlocked_ioctl = richtap_ioctl,
+	.mmap = richtap_mmap,
+};
+
+static int richtap_register(struct haptics_chip *chip)
+{
+	struct haptics_richtap *rt;
+	int ret;
+
+	static_assert(sizeof(struct richtap_slot) == 1024);
+
+	rt = kzalloc(sizeof(*rt), GFP_KERNEL);
+	if (!rt)
+		return -ENOMEM;
+	kref_init(&rt->ref);
+	rt->ring = vmalloc_user(RICHTAP_MAP_SIZE);
+	if (!rt->ring) {
+		ret = -ENOMEM;
+		goto free;
+	}
+	mutex_init(&rt->lock);
+	INIT_DELAYED_WORK(&rt->stream_work, richtap_stream_work);
+	rt->chip = chip;
+	rt->gain = 128;
+	rt->misc.minor = MISC_DYNAMIC_MINOR;
+	rt->misc.name = "aw8697_haptic";
+	rt->misc.fops = &richtap_fops;
+	rt->misc.parent = chip->dev;
+	rt->misc.mode = 0600;
+	chip->richtap = rt;
+	ret = misc_register(&rt->misc);
+	if (!ret)
+		return 0;
+	chip->richtap = NULL;
+free:
+	kref_put(&rt->ref, richtap_free);
+	return ret;
+}
+
+static void richtap_unregister(struct haptics_chip *chip)
+{
+	struct haptics_richtap *rt = chip->richtap;
+
+	if (!rt)
+		return;
+	misc_deregister(&rt->misc);
+	mutex_lock(&rt->lock);
+	richtap_stop(rt);
+	rt->chip = NULL;
+	mutex_unlock(&rt->lock);
+	cancel_delayed_work_sync(&rt->stream_work);
+	mutex_lock(&chip->play.lock);
+	chip->richtap_streaming = false;
+	chip->richtap = NULL;
+	mutex_unlock(&chip->play.lock);
+	kref_put(&rt->ref, richtap_free);
+}
+
 static irqreturn_t fifo_empty_irq_handler(int irq, void *data)
 {
 	struct haptics_chip *chip = data;
@@ -3407,6 +3827,10 @@ static irqreturn_t fifo_empty_irq_handler(int irq, void *data)
 
 	mutex_lock(&chip->play.lock);
 	status = &chip->play.fifo_status;
+	if (chip->richtap_streaming) {
+		richtap_refill(chip);
+		goto unlock;
+	}
 	if (atomic_read(&status->written_done) == 1) {
 		/*
 		 * Check the FIFO real time fill status before stopping
@@ -4076,6 +4500,9 @@ static int haptics_parse_dt(struct haptics_chip *chip)
 		rc = -EINVAL;
 		goto free_pbs;
 	}
+	config->calibration_vmax_mv = config->vmax_mv;
+	of_property_read_u32(node, "qcom,Vrms_mv", &config->calibration_vmax_mv);
+	config->calibration_vmax_mv = min(config->calibration_vmax_mv, config->vmax_mv);
 
 	chip->haptic_gpio = of_get_named_gpio(node, "haptic-gpio", 0);
 	chip->long_gain_reduced = DIRECT_PLAY_MAX_AMPLITUDE;
@@ -4647,7 +5074,7 @@ static int haptics_detect_lra_frequency(struct haptics_chip *chip)
 {
 	int rc;
 	u8 autores_cfg, drv_duty_cfg, amplitude, mask, val;
-	u32 vmax_mv = chip->config.vmax_mv;
+	u32 vmax_mv = chip->config.calibration_vmax_mv;
 
 	rc = haptics_read(chip, chip->cfg_addr_base,
 			HAP_CFG_AUTORES_CFG_REG, &autores_cfg, 1);
@@ -5248,6 +5675,13 @@ static int haptics_probe(struct platform_device *pdev)
 		dev_err(chip->dev, "start lra_calibrate failed, rc=%d\n", rc);
 #endif
 
+	if (of_property_read_bool(chip->dev->of_node, "nothing,richtap") &&
+	    chip->custom_effect && chip->custom_effect->fifo) {
+		rc = richtap_register(chip);
+		if (rc)
+			dev_err(chip->dev, "Failed to register RichTap: %d\n", rc);
+	}
+
 	return 0;
 destroy_ff:
 	input_ff_destroy(chip->input_dev);
@@ -5258,6 +5692,7 @@ static void haptics_remove(struct platform_device *pdev)
 {
 	struct haptics_chip *chip = dev_get_drvdata(&pdev->dev);
 
+	richtap_unregister(chip);
 	if (chip->pbs_node)
 		of_node_put(chip->pbs_node);
 
