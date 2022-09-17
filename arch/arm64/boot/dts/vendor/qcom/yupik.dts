@@ -36,3 +36,7 @@
 &tlmm {
 	compatible = "nothing,spacewar-tlmm", "qcom,yupik-pinctrl";
 };
+
+&icnss2 {
+	nothing,dms-mac-reversed;
+};
