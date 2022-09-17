@@ -12,7 +12,10 @@ dtb-$(CONFIG_ARCH_QCOM) += lahaina-moto-base-v2.1.dtb \
 	lahaina-tundra-dvt1-overlay.dtbo \
 	lahaina-tundra-dvt2-overlay.dtbo \
 	yupik-moto-base.dtb \
-	yupik-dubai-evb-overlay.dtbo
+	yupik-dubai-evb-overlay.dtbo \
+	yupik.dtb \
+	yupik-qrd-overlay.dtbo \
+	yupik-qrd-pm7250b-overlay.dtbo
 
 DTC_FLAGS += -@
 DTC_INCLUDE := $(src)/include
