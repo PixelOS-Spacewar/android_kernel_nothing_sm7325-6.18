@@ -241,6 +241,18 @@ out:
 	return ret;
 }
 
+static ssize_t scan_stats_show(struct device *dev,
+			       struct device_attribute *attr, char *buf)
+{
+	struct nfc_dev *nfc_dev = dev_get_drvdata(dev);
+	int value = gpio_get_value_cansleep(nfc_dev->gpio.clkreq);
+
+	if (value < 0)
+		return value;
+	return sysfs_emit(buf, "%d\n", value);
+}
+static DEVICE_ATTR_RO(scan_stats);
+
 static const struct file_operations nfc_i2c_dev_fops = {
 	.owner = THIS_MODULE,
 	.llseek = noop_llseek,
@@ -336,7 +348,8 @@ int nfc_i2c_dev_probe(struct i2c_client *client)
 	spin_lock_init(&i2c_dev->irq_enabled_lock);
 
 	ret = nfc_misc_probe(nfc_dev, &nfc_i2c_dev_fops, DEV_COUNT,
-				NFC_CHAR_DEV_NAME, CLASS_NAME);
+				of_device_is_compatible(client->dev.of_node, "nothing,spacewar-nfc") ?
+				"pn553" : NFC_CHAR_DEV_NAME, CLASS_NAME);
 	if (ret) {
 		pr_err("%s: nfc_misc_probe failed\n", __func__);
 		goto err_mutex_destroy;
@@ -362,6 +375,12 @@ int nfc_i2c_dev_probe(struct i2c_client *client)
 	ret = nfcc_hw_check(nfc_dev);
 	if (ret) {
 		pr_err("nfc hw check failed ret %d\n", ret);
+	}
+
+	if (of_device_is_compatible(client->dev.of_node, "nothing,spacewar-nfc")) {
+		ret = device_create_file(&client->dev, &dev_attr_scan_stats);
+		if (ret)
+			dev_warn(&client->dev, "Could not expose NFC scan stats: %d\n", ret);
 	}
 
 	device_init_wakeup(&client->dev, true);
@@ -401,6 +420,7 @@ void nfc_i2c_dev_remove(struct i2c_client *client)
 {
 	struct nfc_dev *nfc_dev = NULL;
 
+	device_remove_file(&client->dev, &dev_attr_scan_stats);
 	pr_info("%s: remove device\n", __func__);
 	nfc_dev = i2c_get_clientdata(client);
 	if (!nfc_dev) {

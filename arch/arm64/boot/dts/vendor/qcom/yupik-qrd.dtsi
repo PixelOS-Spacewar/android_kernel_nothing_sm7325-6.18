@@ -48,7 +48,7 @@
 	#address-cells = <1>;
 	#size-cells = <0>;
 	nq@28 {
-		compatible = "qcom,sn-nci";
+		compatible = "nothing,spacewar-nfc", "qcom,sn-nci";
 		reg = <0x28>;
 		qcom,sn-irq = <&tlmm 41 0x00>;
 		qcom,sn-ven = <&tlmm 38 0x00>;
