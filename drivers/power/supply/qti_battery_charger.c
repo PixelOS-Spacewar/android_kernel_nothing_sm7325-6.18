@@ -135,6 +135,11 @@ enum usb_property_id {
 	USB_CONNECTOR_TYPE,
 	F_ACTIVE,
 	USB_NUM_PORTS,
+	USB_CHARGE_PUMP_ENABLE,
+	USB_CC_ORIENTATION,
+	USB_CHARGE_ENABLE,
+	USB_SLOWCHARGE_ENABLE,
+	USB_CHARGE_POWER,
 	USB_PROP_MAX,
 };
 
@@ -150,6 +155,13 @@ enum wireless_property_id {
 	WLS_INPUT_CURR_LIMIT,
 	WLS_ADAP_TYPE,
 	WLS_CONN_TEMP,
+	WLS_VOLT_TX,
+	WLS_CURR_TX,
+	WLS_ST38_REG,
+	WLS_ST38_DATA,
+	WLS_REVERSE_STATUS,
+	WLS_REVERSE_FOD,
+	WLS_ST38_EN,
 	WLS_PROP_MAX,
 };
 
@@ -280,6 +292,7 @@ struct battery_chg_dev {
 	bool				ship_mode_en;
 	bool				debug_battery_detected;
 	bool				wls_not_supported;
+	bool				spacewar;
 	bool				wls_fw_update_reqd;
 	u32				wls_fw_version;
 	u16				wls_fw_crc;
@@ -474,12 +487,43 @@ static int battery_chg_write(struct battery_chg_dev *bcdev, void *data,
 	return rc;
 }
 
+/*
+ * Spacewar's PMIC firmware uses the IDs immediately after CONNECTOR_TYPE
+ * and BOOST_EN for its extensions. Keep the newer IDs used by the other
+ * boards as the cache indices and translate only at the GLINK boundary.
+ */
+static int battery_chg_spacewar_wire_id(struct battery_chg_dev *bcdev,
+				       struct psy_state *pst, u32 id)
+{
+	if (!bcdev->spacewar)
+		return id;
+
+	if (pst == &bcdev->psy_list[PSY_TYPE_USB]) {
+		if (id >= USB_CHARGE_PUMP_ENABLE)
+			return USB_CONNECTOR_TYPE + 1 + id - USB_CHARGE_PUMP_ENABLE;
+		if (id > USB_CONNECTOR_TYPE)
+			return -EOPNOTSUPP;
+	} else if (pst == &bcdev->psy_list[PSY_TYPE_WLS]) {
+		if (id >= WLS_VOLT_TX)
+			return WLS_BOOST_EN + 1 + id - WLS_VOLT_TX;
+		if (id > WLS_BOOST_EN)
+			return -EOPNOTSUPP;
+	} else if (pst == &bcdev->psy_list[PSY_TYPE_BATTERY] && id > BATT_POWER_AVG) {
+		return -EOPNOTSUPP;
+	}
+
+	return id;
+}
+
 static int write_property_id(struct battery_chg_dev *bcdev,
 			struct psy_state *pst, u32 prop_id, u32 val)
 {
 	struct battery_charger_req_msg req_msg = { { 0 } };
+	int wire_id = battery_chg_spacewar_wire_id(bcdev, pst, prop_id);
 
-	req_msg.property_id = prop_id;
+	if (wire_id < 0)
+		return wire_id;
+	req_msg.property_id = wire_id;
 	req_msg.battery_id = 0;
 	req_msg.value = val;
 	req_msg.hdr.owner = MSG_OWNER_BC;
@@ -497,8 +541,11 @@ static int read_property_id(struct battery_chg_dev *bcdev,
 			struct psy_state *pst, u32 prop_id)
 {
 	struct battery_charger_req_msg req_msg = { { 0 } };
+	int wire_id = battery_chg_spacewar_wire_id(bcdev, pst, prop_id);
 
-	req_msg.property_id = prop_id;
+	if (wire_id < 0)
+		return wire_id;
+	req_msg.property_id = wire_id;
 	req_msg.battery_id = 0;
 	req_msg.value = 0;
 	req_msg.hdr.owner = MSG_OWNER_BC;
@@ -668,6 +715,7 @@ static void handle_message(struct battery_chg_dev *bcdev, void *data,
 	struct wireless_fw_get_version_resp *fw_ver_msg;
 	struct psy_state *pst;
 	bool ack_set = false;
+	u32 prop_id;
 
 	switch (resp_msg->hdr.opcode) {
 	case BC_BATTERY_STATUS_GET:
@@ -692,10 +740,14 @@ static void handle_message(struct battery_chg_dev *bcdev, void *data,
 		break;
 	case BC_USB_STATUS_GET(USB_1_PORT_ID):
 		pst = &bcdev->psy_list[PSY_TYPE_USB];
-		if (validate_message(bcdev, resp_msg, len) &&
-		    resp_msg->property_id < pst->prop_count) {
-			pst->prop[resp_msg->property_id] = resp_msg->value;
-			ack_set = true;
+		if (validate_message(bcdev, resp_msg, len)) {
+			prop_id = resp_msg->property_id;
+			if (bcdev->spacewar && prop_id > USB_CONNECTOR_TYPE)
+				prop_id += USB_CHARGE_PUMP_ENABLE - USB_CONNECTOR_TYPE - 1;
+			if (prop_id < pst->prop_count) {
+				pst->prop[prop_id] = resp_msg->value;
+				ack_set = true;
+			}
 		}
 
 		break;
@@ -715,10 +767,14 @@ static void handle_message(struct battery_chg_dev *bcdev, void *data,
 		break;
 	case BC_WLS_STATUS_GET:
 		pst = &bcdev->psy_list[PSY_TYPE_WLS];
-		if (validate_message(bcdev, resp_msg, len) &&
-		    resp_msg->property_id < pst->prop_count) {
-			pst->prop[resp_msg->property_id] = resp_msg->value;
-			ack_set = true;
+		if (validate_message(bcdev, resp_msg, len)) {
+			prop_id = resp_msg->property_id;
+			if (bcdev->spacewar && prop_id > WLS_BOOST_EN)
+				prop_id += WLS_VOLT_TX - WLS_BOOST_EN - 1;
+			if (prop_id < pst->prop_count) {
+				pst->prop[prop_id] = resp_msg->value;
+				ack_set = true;
+			}
 		}
 
 		break;
@@ -2317,6 +2373,193 @@ static ssize_t ship_mode_en_show(const struct class *c, const struct class_attri
 }
 static CLASS_ATTR_RW(ship_mode_en);
 
+QTI_CHARGER_RO_SHOW(charge_pump_enable, PSY_TYPE_USB, USB_CHARGE_PUMP_ENABLE);
+
+QTI_CHARGER_RO_SHOW(typec_cc_orientation, PSY_TYPE_USB, USB_CC_ORIENTATION);
+
+QTI_CHARGER_RO_SHOW(charge_power, PSY_TYPE_USB, USB_CHARGE_POWER);
+
+static ssize_t usb_charger_en_store(const struct class *c,
+				 const struct class_attribute *attr,
+				 const char *buf, size_t count)
+{
+	struct battery_chg_dev *bcdev = container_of(c, struct battery_chg_dev,
+						     battery_class);
+	bool value;
+	int ret;
+
+	ret = kstrtobool(buf, &value);
+	if (ret)
+		return ret;
+
+	ret = write_property_id(bcdev, &bcdev->psy_list[PSY_TYPE_USB],
+				USB_CHARGE_ENABLE, value);
+	return ret < 0 ? ret : count;
+}
+
+QTI_CHARGER_RW_SHOW(usb_charger_en, PSY_TYPE_USB, USB_CHARGE_ENABLE);
+
+static ssize_t charging_enabled_store(const struct class *c,
+				 const struct class_attribute *attr,
+				 const char *buf, size_t count)
+{
+	struct battery_chg_dev *bcdev = container_of(c, struct battery_chg_dev,
+						     battery_class);
+	bool value;
+	int ret;
+
+	ret = kstrtobool(buf, &value);
+	if (ret)
+		return ret;
+
+	ret = write_property_id(bcdev, &bcdev->psy_list[PSY_TYPE_USB],
+				USB_CHARGE_ENABLE, value);
+	return ret < 0 ? ret : count;
+}
+
+QTI_CHARGER_RW_SHOW(charging_enabled, PSY_TYPE_USB, USB_CHARGE_ENABLE);
+
+static ssize_t slowcharge_en_store(const struct class *c,
+				 const struct class_attribute *attr,
+				 const char *buf, size_t count)
+{
+	struct battery_chg_dev *bcdev = container_of(c, struct battery_chg_dev,
+						     battery_class);
+	u32 value;
+	int ret;
+
+	ret = kstrtou32(buf, 16, &value);
+	if (ret)
+		return ret;
+
+	ret = write_property_id(bcdev, &bcdev->psy_list[PSY_TYPE_USB],
+				USB_SLOWCHARGE_ENABLE, value);
+	return ret < 0 ? ret : count;
+}
+
+QTI_CHARGER_RW_SHOW(slowcharge_en, PSY_TYPE_USB, USB_SLOWCHARGE_ENABLE);
+
+QTI_CHARGER_RO_SHOW(wls_volt_tx, PSY_TYPE_WLS, WLS_VOLT_TX);
+
+QTI_CHARGER_RO_SHOW(wls_curr_tx, PSY_TYPE_WLS, WLS_CURR_TX);
+
+QTI_CHARGER_RO_SHOW(wls_reverse_status, PSY_TYPE_WLS, WLS_REVERSE_STATUS);
+
+QTI_CHARGER_RO_SHOW(wls_reverse_fod, PSY_TYPE_WLS, WLS_REVERSE_FOD);
+
+static ssize_t wls_st38_reg_store(const struct class *c,
+				 const struct class_attribute *attr,
+				 const char *buf, size_t count)
+{
+	struct battery_chg_dev *bcdev = container_of(c, struct battery_chg_dev,
+						     battery_class);
+	u32 value;
+	int ret;
+
+	ret = kstrtou32(buf, 16, &value);
+	if (ret)
+		return ret;
+
+	ret = write_property_id(bcdev, &bcdev->psy_list[PSY_TYPE_WLS],
+				WLS_ST38_REG, value);
+	return ret < 0 ? ret : count;
+}
+
+static ssize_t wls_st38_reg_show(const struct class *c,
+				const struct class_attribute *attr, char *buf)
+{
+	struct battery_chg_dev *bcdev = container_of(c, struct battery_chg_dev,
+						     battery_class);
+	struct psy_state *pst = &bcdev->psy_list[PSY_TYPE_WLS];
+	u32 value;
+	int ret;
+
+	ret = read_property_id(bcdev, pst, WLS_ST38_REG);
+	if (ret)
+		return ret;
+
+	value = pst->prop[WLS_ST38_REG];
+	return sysfs_emit(buf, "0x%04x\n", value);
+}
+static CLASS_ATTR_RW(wls_st38_reg);
+
+static ssize_t wls_st38_data_store(const struct class *c,
+				 const struct class_attribute *attr,
+				 const char *buf, size_t count)
+{
+	struct battery_chg_dev *bcdev = container_of(c, struct battery_chg_dev,
+						     battery_class);
+	u32 value;
+	int ret;
+
+	ret = kstrtou32(buf, 0, &value);
+	if (ret)
+		return ret;
+
+	ret = write_property_id(bcdev, &bcdev->psy_list[PSY_TYPE_WLS],
+				WLS_ST38_DATA, value);
+	return ret < 0 ? ret : count;
+}
+
+static ssize_t wls_st38_data_show(const struct class *c,
+				const struct class_attribute *attr, char *buf)
+{
+	struct battery_chg_dev *bcdev = container_of(c, struct battery_chg_dev,
+						     battery_class);
+	struct psy_state *pst = &bcdev->psy_list[PSY_TYPE_WLS];
+	u32 value;
+	int ret;
+
+	ret = read_property_id(bcdev, pst, WLS_ST38_DATA);
+	if (ret)
+		return ret;
+
+	value = pst->prop[WLS_ST38_DATA];
+	return sysfs_emit(buf, "0x%04x; %u\n", value, value);
+}
+static CLASS_ATTR_RW(wls_st38_data);
+
+static ssize_t wls_st38_en_store(const struct class *c,
+				 const struct class_attribute *attr,
+				 const char *buf, size_t count)
+{
+	struct battery_chg_dev *bcdev = container_of(c, struct battery_chg_dev,
+						     battery_class);
+	bool value;
+	int ret;
+
+	ret = kstrtobool(buf, &value);
+	if (ret)
+		return ret;
+
+	ret = write_property_id(bcdev, &bcdev->psy_list[PSY_TYPE_WLS],
+				WLS_ST38_EN, value);
+	return ret < 0 ? ret : count;
+}
+
+QTI_CHARGER_RW_SHOW(wls_st38_en, PSY_TYPE_WLS, WLS_ST38_EN);
+
+static struct attribute *spacewar_battery_attrs[] = {
+	&class_attr_charge_pump_enable.attr,
+	&class_attr_typec_cc_orientation.attr,
+	&class_attr_charge_power.attr,
+	&class_attr_usb_charger_en.attr,
+	&class_attr_charging_enabled.attr,
+	&class_attr_slowcharge_en.attr,
+	&class_attr_wls_volt_tx.attr,
+	&class_attr_wls_curr_tx.attr,
+	&class_attr_wls_reverse_status.attr,
+	&class_attr_wls_reverse_fod.attr,
+	&class_attr_wls_st38_reg.attr,
+	&class_attr_wls_st38_data.attr,
+	&class_attr_wls_st38_en.attr,
+	NULL,
+};
+
+static const struct attribute_group spacewar_battery_group = {
+	.attrs = spacewar_battery_attrs,
+};
+
 static struct attribute *battery_class_attrs[] = {
 	&class_attr_soh.attr,
 	&class_attr_resistance.attr,
@@ -2340,6 +2583,12 @@ static struct attribute *battery_class_attrs[] = {
 	NULL,
 };
 ATTRIBUTE_GROUPS(battery_class);
+
+static const struct attribute_group *spacewar_battery_groups[] = {
+	&battery_class_group,
+	&spacewar_battery_group,
+	NULL
+};
 
 static struct attribute *battery_class_usb_2_attrs[] = {
 	&class_attr_soh.attr,
@@ -2748,6 +2997,7 @@ static int battery_chg_probe(struct platform_device *pdev)
 	bcdev->psy_list[PSY_TYPE_WLS].opcode_set = BC_WLS_STATUS_SET;
 	bcdev->usb_active[USB_1_PORT_ID] = true;
 
+	bcdev->spacewar = of_device_is_compatible(dev->of_node, "nothing,spacewar-charger");
 	rc = of_property_read_u32(dev->of_node, "qcom,multiport-usb", &bcdev->num_usb_ports);
 	if (rc < 0)
 		bcdev->num_usb_ports = 1;
@@ -2835,7 +3085,9 @@ static int battery_chg_probe(struct platform_device *pdev)
 
 	bcdev->battery_class.name = "qcom-battery";
 
-	if (bcdev->num_usb_ports == 2 && bcdev->wls_not_supported)
+	if (bcdev->spacewar)
+		bcdev->battery_class.class_groups = spacewar_battery_groups;
+	else if (bcdev->num_usb_ports == 2 && bcdev->wls_not_supported)
 		bcdev->battery_class.class_groups = battery_class_usb_2_no_wls_groups;
 	else if (bcdev->num_usb_ports == 2)
 		bcdev->battery_class.class_groups = battery_class_usb_2_groups;
