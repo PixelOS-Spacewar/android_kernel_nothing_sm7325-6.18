@@ -1052,14 +1052,21 @@ static void sde_connector_pre_update_fod_hbm(struct sde_connector *c_conn)
 {
 	struct dsi_panel *panel;
 	u32 refresh_rate;
-	bool status;
+	bool status, global_hbm, doze;
+	int rc;
 
 	panel = sde_connector_panel(c_conn);
 	if (!panel)
 		return;
 
 	mutex_lock(&panel->panel_lock);
+	if (!panel->cur_mode || !panel->panel_initialized ||
+	    panel->power_mode == SDE_MODE_DPMS_OFF) {
+		mutex_unlock(&panel->panel_lock);
+		return;
+	}
 	refresh_rate = panel->cur_mode->timing.refresh_rate;
+	global_hbm = panel->bl_config.bl_hbm_level != 0;
 	mutex_unlock(&panel->panel_lock);
 
 	status = sde_connector_is_fod_enabled(c_conn);
@@ -1069,9 +1076,33 @@ static void sde_connector_pre_update_fod_hbm(struct sde_connector *c_conn)
 	if (status && refresh_rate >= 120)
 		sde_encoder_wait_for_event(c_conn->encoder, MSM_ENC_VBLANK);
 
-	dsi_panel_set_fod_hbm(panel, status);
+	doze = c_conn->lp_mode == SDE_MODE_DPMS_LP1 ||
+		c_conn->lp_mode == SDE_MODE_DPMS_LP2;
+	if (global_hbm && doze && status) {
+		mutex_lock(&c_conn->lock);
+		rc = c_conn->ops.set_power(&c_conn->base, SDE_MODE_DPMS_ON,
+					  c_conn->display);
+		if (!rc)
+			c_conn->last_panel_power_mode = SDE_MODE_DPMS_ON;
+		mutex_unlock(&c_conn->lock);
+		if (rc)
+			return;
+	}
 
-	dsi_panel_set_fod_ui(panel, status);
+	rc = dsi_panel_set_fod_hbm(panel, status);
+	if (global_hbm && !rc)
+		sde_encoder_wait_for_event(c_conn->encoder, MSM_ENC_VBLANK);
+
+	if (global_hbm && doze && (!status || rc)) {
+		mutex_lock(&c_conn->lock);
+		if (!c_conn->ops.set_power(&c_conn->base, c_conn->lp_mode,
+					  c_conn->display))
+			c_conn->last_panel_power_mode = c_conn->lp_mode;
+		mutex_unlock(&c_conn->lock);
+	}
+
+	if (!rc)
+		dsi_panel_set_fod_ui(panel, status);
 }
 
 int sde_connector_pre_kickoff(struct drm_connector *connector)

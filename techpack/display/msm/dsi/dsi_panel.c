@@ -2671,6 +2671,9 @@ static int dsi_panel_parse_bl_config(struct dsi_panel *panel)
 		panel->bl_config.bl_max_level = val;
 	}
 
+	utils->read_u32(utils->data, "qcom,mdss-dsi-bl-hbm-level",
+			&panel->bl_config.bl_hbm_level);
+
 	rc = utils->read_u32(utils->data, "qcom,mdss-brightness-max-level",
 		&val);
 	if (rc) {
@@ -4286,6 +4289,12 @@ static int dsi_panel_set_hbm_status(struct dsi_panel *panel,
 	}
 
 	cmd_set = &priv_info->cmd_sets[type];
+	if (!cmd_set->cmds && panel->bl_config.bl_hbm_level &&
+	    panel->bl_config.type == DSI_BACKLIGHT_DCS) {
+		if (hbm_status || fod_hbm_status)
+			bl_level = panel->bl_config.bl_hbm_level;
+		return dsi_panel_update_backlight(panel, bl_level);
+	}
 	if (!cmd_set->cmds) {
 		DSI_ERR("invalid command with type: %u\n", type);
 		return -EINVAL;
