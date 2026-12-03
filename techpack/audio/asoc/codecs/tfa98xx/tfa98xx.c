@@ -785,7 +785,7 @@ static ssize_t tfa98xx_dbgfs_rpc_read(struct file *file,
 #ifdef CONFIG_DEBUG_FS
 	struct i2c_client *i2c = file->private_data;
 #else
-	struct i2c_client *i2c = PDE_DATA(file_inode(file));
+	struct i2c_client *i2c = pde_data(file_inode(file));
 #endif
 
 	struct tfa98xx *tfa98xx = i2c_get_clientdata(i2c);
@@ -838,7 +838,7 @@ static ssize_t tfa98xx_dbgfs_rpc_send(struct file *file,
 #ifdef CONFIG_DEBUG_FS
 	struct i2c_client *i2c = file->private_data;
 #else
-	struct i2c_client *i2c = PDE_DATA(file_inode(file));
+	struct i2c_client *i2c = pde_data(file_inode(file));
 #endif
 	struct tfa98xx *tfa98xx = i2c_get_clientdata(i2c);
 	TfaFileDsc_t *msg_file = NULL;
@@ -2510,7 +2510,7 @@ static int tfa98xx_load_container(struct tfa98xx *tfa98xx)
 {
 	tfa98xx->dsp_fw_state = TFA98XX_DSP_FW_PENDING;
 
-	return request_firmware_nowait(THIS_MODULE, FW_ACTION_HOTPLUG,
+	return request_firmware_nowait(THIS_MODULE, true,
 		fw_name, tfa98xx->dev, GFP_KERNEL,
 		tfa98xx, tfa98xx_container_loaded);
 }
@@ -3087,7 +3087,7 @@ static int tfa98xx_set_fmt(struct snd_soc_dai *dai, unsigned int fmt)
 	/* Supported mode: regular I2S, slave, or PDM */
 	switch (fmt & SND_SOC_DAIFMT_FORMAT_MASK) {
 	case SND_SOC_DAIFMT_I2S:
-		if ((fmt & SND_SOC_DAIFMT_MASTER_MASK) != SND_SOC_DAIFMT_CBS_CFS) {
+		if ((fmt & SND_SOC_DAIFMT_MASTER_MASK) != SND_SOC_DAIFMT_CBC_CFC) {
 			dev_err(codec->dev, "Invalid Codec master mode\n");
 			return -EINVAL;
 		}
@@ -4130,7 +4130,7 @@ static int tfa98xx_parse_dt(struct device *dev, struct tfa98xx *tfa98xx,
 }
 
 static ssize_t tfa98xx_reg_write(struct file *filp, struct kobject *kobj,
-	struct bin_attribute *bin_attr,
+	const struct bin_attribute *bin_attr,
 	char *buf, loff_t off, size_t count)
 {
 	struct device *dev = container_of(kobj, struct device, kobj);
@@ -4147,7 +4147,7 @@ static ssize_t tfa98xx_reg_write(struct file *filp, struct kobject *kobj,
 }
 
 static ssize_t tfa98xx_rw_write(struct file *filp, struct kobject *kobj,
-	struct bin_attribute *bin_attr,
+	const struct bin_attribute *bin_attr,
 	char *buf, loff_t off, size_t count)
 {
 	struct device *dev = container_of(kobj, struct device, kobj);
@@ -4188,7 +4188,7 @@ retry:
 }
 
 static ssize_t tfa98xx_rw_read(struct file *filp, struct kobject *kobj,
-	struct bin_attribute *bin_attr,
+	const struct bin_attribute *bin_attr,
 	char *buf, loff_t off, size_t count)
 {
 	struct device *dev = container_of(kobj, struct device, kobj);
@@ -5378,8 +5378,7 @@ void tfa98xx_set_vendor_info(int id, char *chip){
 
 #endif /*ENABLE_IOCTRL_INTERFACE*/
 
-static int tfa98xx_i2c_probe(struct i2c_client *i2c,
-	const struct i2c_device_id *id)
+static int tfa98xx_i2c_probe(struct i2c_client *i2c)
 {
 	struct snd_soc_dai_driver *dai	= NULL;
 	struct tfa98xx *tfa98xx 		= NULL;
@@ -5442,7 +5441,7 @@ static int tfa98xx_i2c_probe(struct i2c_client *i2c,
 
 	if (gpio_is_valid(tfa98xx->irq_gpio)) {
 		ret = devm_gpio_request_one(&i2c->dev, tfa98xx->irq_gpio,
-			GPIOF_DIR_IN, "TFA98XX_INT");
+			GPIOF_IN, "TFA98XX_INT");
 		if (ret)
 			return ret;
 	}
@@ -5531,10 +5530,6 @@ static int tfa98xx_i2c_probe(struct i2c_client *i2c,
 			break;
 		default:
 			pr_info("Unsupported device revision (0x%x)\n", reg & 0xff);
-			if (gpio_is_valid(tfa98xx->irq_gpio))
-				devm_gpio_free(&i2c->dev, tfa98xx->irq_gpio);
-			if (gpio_is_valid(tfa98xx->reset_gpio))
-				devm_gpio_free(&i2c->dev, tfa98xx->reset_gpio); 		   
 			return -EINVAL;
 		}
 	}
@@ -5663,7 +5658,7 @@ static int tfa98xx_i2c_probe(struct i2c_client *i2c,
 	return 0;
 }
 
-static int tfa98xx_i2c_remove(struct i2c_client *i2c)
+static void tfa98xx_i2c_remove(struct i2c_client *i2c)
 {
 	struct tfa98xx *tfa98xx = i2c_get_clientdata(i2c);
 
@@ -5703,10 +5698,6 @@ static int tfa98xx_i2c_remove(struct i2c_client *i2c)
 #endif
 
 #endif
-	if (gpio_is_valid(tfa98xx->irq_gpio))
-		devm_gpio_free(&i2c->dev, tfa98xx->irq_gpio);
-	if (gpio_is_valid(tfa98xx->reset_gpio))
-		devm_gpio_free(&i2c->dev, tfa98xx->reset_gpio);
 
 	mutex_lock(&tfa98xx_mutex);
 	list_del(&tfa98xx->list);
@@ -5717,7 +5708,6 @@ static int tfa98xx_i2c_remove(struct i2c_client *i2c)
 	}
 	mutex_unlock(&tfa98xx_mutex);
 
-	return 0;
 }
 
 static const struct i2c_device_id tfa98xx_i2c_id[] = {
@@ -5770,8 +5760,7 @@ static int __init tfa98xx_i2c_init(void)
 	tfa98xx_cache = kmem_cache_create("tfa98xx_cache", /* Cache name /proc/slabinfo */
 		PAGE_SIZE, /* Structure size, we should fit in single page */
 		0, /* Structure alignment */
-		(SLAB_HWCACHE_ALIGN | SLAB_RECLAIM_ACCOUNT |
-			SLAB_MEM_SPREAD), /* Cache property */
+		SLAB_HWCACHE_ALIGN | SLAB_RECLAIM_ACCOUNT, /* Cache property */
 		NULL); /* Object constructor */
 	if (!tfa98xx_cache) {
 		pr_err("tfa98xx can't create memory pool\n");

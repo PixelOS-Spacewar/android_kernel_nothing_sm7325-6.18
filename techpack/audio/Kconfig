@@ -53,3 +53,9 @@ config AW882XX_PARAMS_FROM_BIN
 	  Enable it only for params of smartPA is stored in bin file.
 
 endif
+
+config SND_SOC_TFA98XX
+	bool "NXP TFA98xx smart amplifier"
+	depends on QTI_AUDIO_LAHAINA && I2C
+	help
+	  Enable the TFA98xx speaker amplifiers used by Spacewar.
