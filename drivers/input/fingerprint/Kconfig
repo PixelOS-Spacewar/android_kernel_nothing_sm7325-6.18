@@ -1,5 +1,5 @@
 config GOODIX_FINGERPRINT
 	tristate "generic goodix fingerprint driver"
-	default n
+	depends on GPIOLIB && QCOM_PANEL_EVENT_NOTIFIER
 	help
 	  add support for goodix fingerprint driver.

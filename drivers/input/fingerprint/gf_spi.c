@@ -36,8 +36,7 @@
 #include <linux/regulator/consumer.h>
 #include <linux/of_gpio.h>
 #include <linux/timer.h>
-#include <linux/notifier.h>
-#include <linux/fb.h>
+#include <linux/soc/qcom/panel_event_notifier.h>
 #include <linux/pm_qos.h>
 #include <linux/cpufreq.h>
 #include <linux/pm_wakeup.h>
@@ -336,16 +335,20 @@ static int irq_setup(struct gf_dev *gf_dev)
 {
 	int status;
 
-	gf_dev->irq = gf_irq_num(gf_dev);
-	status = request_threaded_irq(gf_dev->irq, NULL, gf_irq,
+	int irq = gf_irq_num(gf_dev);
+
+	if (irq < 0)
+		return irq;
+	status = request_threaded_irq(irq, NULL, gf_irq,
 			IRQF_TRIGGER_RISING | IRQF_ONESHOT,
 			"gf", gf_dev);
 
 	if (status) {
-		pr_err("failed to request IRQ:%d\n", gf_dev->irq);
+		pr_err("failed to request IRQ:%d\n", irq);
 		return status;
 	}
-	enable_irq_wake(gf_dev->irq);
+	gf_dev->irq = irq;
+	enable_irq_wake(irq);
 	gf_dev->irq_enabled = 1;
 
 	return status;
@@ -353,10 +356,12 @@ static int irq_setup(struct gf_dev *gf_dev)
 
 static void irq_cleanup(struct gf_dev *gf_dev)
 {
-	gf_dev->irq_enabled = 0;
-	disable_irq(gf_dev->irq);
+	if (gf_dev->irq < 0)
+		return;
+	gf_disable_irq(gf_dev);
 	disable_irq_wake(gf_dev->irq);
 	free_irq(gf_dev->irq, gf_dev);
+	gf_dev->irq = -EINVAL;
 }
 
 static void gf_kernel_key_input(struct gf_dev *gf_dev, struct gf_key *gf_key)
@@ -501,8 +506,10 @@ static long gf_ioctl(struct file *filp, unsigned int cmd, unsigned long arg)
 
 	case GF_IOC_REMOVE:
 		pr_debug("%s GF_IOC_REMOVE\n", __func__);
+		mutex_lock(&device_list_lock);
 		irq_cleanup(gf_dev);
 		gf_cleanup(gf_dev);
+		mutex_unlock(&device_list_lock);
 		break;
 
 	case GF_IOC_CHIP_INFO:
@@ -532,6 +539,9 @@ static long gf_compat_ioctl(struct file *filp, unsigned int cmd, unsigned long a
 #endif /*CONFIG_COMPAT*/
 
 
+static void goodix_panel_event(enum panel_event_notifier_tag tag,
+			       struct panel_event_notification *event, void *data);
+
 static int gf_open(struct inode *inode, struct file *filp)
 {
 	struct gf_dev *gf_dev = &gf;
@@ -547,42 +557,41 @@ static int gf_open(struct inode *inode, struct file *filp)
 		}
 	}
 
-	if (status == 0) {
-		if (status == 0) {
-			gf_dev->users++;
-			filp->private_data = gf_dev;
-			nonseekable_open(inode, filp);
-			pr_info("Succeed to open device. irq = %d\n",
-					gf_dev->irq);
-			if (gf_dev->users == 1) {
-				status = check_drm_dt(gf_dev);
-				if(status)
-					pr_err("goodix fp parse drm-panel fail\n");
-				if(gf_dev->active_panel){
-					status = drm_panel_notifier_register(gf_dev->active_panel, &gf_dev->notifier);
-					if(status)
-						pr_err("goodix fp drm_panel_notifier_register fail: %d\n",status);
-				}
-				status = gf_parse_dts(gf_dev);
-				if (status)
-					goto err_parse_dt;
+	if (status)
+		goto unlock;
 
-				status = irq_setup(gf_dev);
-				if (status)
-					goto err_irq;
-			}
-			gf_dev->device_available = 1;
+	if (gf_dev->irq < 0) {
+		status = gf_parse_dts(gf_dev);
+		if (status)
+			goto unlock;
+
+		status = irq_setup(gf_dev);
+		if (status) {
+			gf_cleanup(gf_dev);
+			goto unlock;
 		}
-	} else {
-		pr_info("No device for minor %d\n", iminor(inode));
 	}
-	mutex_unlock(&device_list_lock);
 
-	return status;
-err_irq:
-	gf_cleanup(gf_dev);
-err_parse_dt:
-        mutex_unlock(&device_list_lock);
+	if (!gf_dev->panel_cookie && !check_drm_dt(gf_dev)) {
+		void *cookie;
+
+		cookie = panel_event_notifier_register(PANEL_EVENT_NOTIFICATION_PRIMARY,
+				PANEL_EVENT_NOTIFIER_CLIENT_FINGERPRINT,
+				gf_dev->active_panel, goodix_panel_event, gf_dev);
+		if (IS_ERR(cookie))
+			dev_warn(&gf_dev->spi->dev, "Panel notifier registration failed: %ld\n",
+				 PTR_ERR(cookie));
+		else
+			gf_dev->panel_cookie = cookie;
+	}
+
+	gf_dev->users++;
+	filp->private_data = gf_dev;
+	gf_dev->device_available = 1;
+	status = nonseekable_open(inode, filp);
+
+unlock:
+	mutex_unlock(&device_list_lock);
 	return status;
 }
 
@@ -612,7 +621,8 @@ static int gf_release(struct inode *inode, struct file *filp)
 	if (!gf_dev->users) {
 
 		pr_info("disble_irq. irq = %d\n", gf_dev->irq);
-		gf_disable_irq(gf_dev);
+		if (gf_dev->irq >= 0)
+			gf_disable_irq(gf_dev);
 		/*power off the sensor*/
 		gf_dev->device_available = 0;
 		gf_power_off(gf_dev);
@@ -638,57 +648,35 @@ static const struct file_operations gf_fops = {
 #endif
 };
 
-static int goodix_fb_state_chg_callback(struct notifier_block *nb,
-		unsigned long val, void *data)
+static void goodix_panel_event(enum panel_event_notifier_tag tag,
+			       struct panel_event_notification *event, void *data)
 {
-	struct gf_dev *gf_dev;
-	struct drm_panel_notifier *evdata = data;
-	unsigned int blank;
-	char msg = 0;
+	struct gf_dev *gf_dev = data;
+	char msg;
 
-	if (val != DRM_PANEL_EARLY_EVENT_BLANK)
-		return 0;
-	pr_info("[info] %s go to the goodix_fb_state_chg_callback value = %d\n",
-			__func__, (int)val);
-	gf_dev = container_of(nb, struct gf_dev, notifier);
-	if (evdata && evdata->data && val == DRM_PANEL_EARLY_EVENT_BLANK && gf_dev) {
-		blank = *(int *)(evdata->data);
-		switch (blank) {
-		case DRM_PANEL_BLANK_POWERDOWN:
-			if (gf_dev->device_available == 1) {
-				gf_dev->fb_black = 1;
-#if defined(GF_NETLINK_ENABLE)
-				msg = GF_NET_EVENT_FB_BLACK;
-				sendnlmsg(&msg);
-#elif defined(GF_FASYNC)
-				if (gf_dev->async)
-					kill_fasync(&gf_dev->async, SIGIO, POLL_IN);
-#endif
-			}
-			break;
-		case DRM_PANEL_BLANK_UNBLANK:
-			if (gf_dev->device_available == 1) {
-				gf_dev->fb_black = 0;
-#if defined(GF_NETLINK_ENABLE)
-				msg = GF_NET_EVENT_FB_UNBLACK;
-				sendnlmsg(&msg);
-#elif defined(GF_FASYNC)
-				if (gf_dev->async)
-					kill_fasync(&gf_dev->async, SIGIO, POLL_IN);
-#endif
-			}
-			break;
-		default:
-			pr_info("%s defalut\n", __func__);
-			break;
-		}
+	if (!event->notif_data.early_trigger || !READ_ONCE(gf_dev->device_available))
+		return;
+
+	switch (event->notif_type) {
+	case DRM_PANEL_EVENT_BLANK:
+		gf_dev->fb_black = 1;
+		msg = GF_NET_EVENT_FB_BLACK;
+		break;
+	case DRM_PANEL_EVENT_UNBLANK:
+		gf_dev->fb_black = 0;
+		msg = GF_NET_EVENT_FB_UNBLACK;
+		break;
+	default:
+		return;
 	}
-	return NOTIFY_OK;
-}
 
-static struct notifier_block goodix_noti_block = {
-	.notifier_call = goodix_fb_state_chg_callback,
-};
+#if defined(GF_NETLINK_ENABLE)
+	sendnlmsg(&msg);
+#elif defined(GF_FASYNC)
+	if (gf_dev->async)
+		kill_fasync(&gf_dev->async, SIGIO, POLL_IN);
+#endif
+}
 
 static struct class *gf_class;
 #if defined(USE_SPI_BUS)
@@ -710,6 +698,7 @@ static int gf_probe(struct platform_device *pdev)
 #elif defined(USE_PLATFORM_BUS)
 	gf_dev->spi = pdev;
 #endif
+	gf_dev->irq = -EINVAL;
 	gf_dev->irq_gpio = -EINVAL;
 	gf_dev->reset_gpio = -EINVAL;
 	gf_dev->pwr_gpio = -EINVAL;
@@ -740,6 +729,7 @@ static int gf_probe(struct platform_device *pdev)
 		list_add(&gf_dev->device_entry, &device_list);
 	} else {
 		gf_dev->devt = 0;
+		mutex_unlock(&device_list_lock);
 		goto error_hw;
 	}
 	mutex_unlock(&device_list_lock);
@@ -772,9 +762,6 @@ static int gf_probe(struct platform_device *pdev)
 	spi_clock_set(gf_dev, 1000000);
 #endif
 
-	gf_dev->notifier = goodix_noti_block;
-	/*fb_register_client(&gf_dev->notifier);*/
-
 	fp_ws = wakeup_source_register(&gf_dev->spi->dev,"fp_ws");
 
 	pr_info("version V%d.%d.%02d\n", VER_MAJOR, VER_MINOR, PATCH_LEVEL);
@@ -806,27 +793,26 @@ error_hw:
 }
 
 #if defined(USE_SPI_BUS)
-static int gf_remove(struct spi_device *spi)
+static void gf_remove(struct spi_device *spi)
 #elif defined(USE_PLATFORM_BUS)
-static int gf_remove(struct platform_device *pdev)
+static void gf_remove(struct platform_device *pdev)
 #endif
 {
 	struct gf_dev *gf_dev = &gf;
-
-	wakeup_source_unregister(fp_ws);
-	fb_unregister_client(&gf_dev->notifier);
-	if (gf_dev->input)
-		input_unregister_device(gf_dev->input);
-	input_free_device(gf_dev->input);
 
 	/* prevent new opens */
 	mutex_lock(&device_list_lock);
 	list_del(&gf_dev->device_entry);
 	device_destroy(gf_class, gf_dev->devt);
 	clear_bit(MINOR(gf_dev->devt), minors);
+	gf_dev->device_available = 0;
+	panel_event_notifier_unregister(gf_dev->panel_cookie);
+	gf_dev->panel_cookie = NULL;
+	irq_cleanup(gf_dev);
+	gf_cleanup(gf_dev);
 	mutex_unlock(&device_list_lock);
-
-	return 0;
+	wakeup_source_unregister(fp_ws);
+	input_unregister_device(gf_dev->input);
 }
 
 static const struct of_device_id gx_match_table[] = {
@@ -864,7 +850,7 @@ static int __init gf_init(void)
 		return status;
 	}
 	SPIDEV_MAJOR = status;
-	gf_class = class_create(THIS_MODULE, CLASS_NAME);
+	gf_class = class_create(CLASS_NAME);
 	if (IS_ERR(gf_class)) {
 		unregister_chrdev(SPIDEV_MAJOR, gf_driver.driver.name);
 		pr_warn("Failed to create class.\n");

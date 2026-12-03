@@ -901,6 +901,7 @@
 		fp-gpio-power = <&tlmm 2 0x00>;
 		fp-gpio-irq = <&tlmm 34 0x00>;
 		fp-gpio-reset = <&tlmm 61 0x00>;
+		panel = <&dsi_rm692e5_visionox_amoled_120hz_cmd>;
 		status = "okay";
 	};
 };
