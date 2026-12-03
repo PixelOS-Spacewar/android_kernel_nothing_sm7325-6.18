@@ -6,4 +6,29 @@
 	model = "Qualcomm Technologies, Inc. Yupik SoC";
 	compatible = "qcom,yupik";
 	qcom,board-id = <0 0>;
+
+	chosen {
+		bootargs = "log_buf_len=256K rcupdate.rcu_expedited=1 rcu_nocbs=0-7";
+	};
+};
+
+
+&cdsp_mem {qseecom_mem {
+	size = <0x0 0x1400000>;
+};
+
+&pil_trustedvm_mem {
+	reg = <0x0 0xd0800000 0x0 0x76f7000>;
+};
+
+&qrtr_shbuf {
+	reg = <0x0 0xd7ef7000 0x0 0x9000>;
+};
+
+&chan0_shbuf {
+	reg = <0x0 0xd7f00000 0x0 0x80000>;
+};
+
+&chan1_shbuf {
+	reg = <0x0 0xd7f80000 0x0 0x4000>;
 };
