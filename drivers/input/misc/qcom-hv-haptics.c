@@ -2263,8 +2263,8 @@ static int haptics_load_constant_effect(struct haptics_chip *chip, u8 amplitude)
 	int rc = 0;
 
 	mutex_lock(&chip->play.lock);
-	if (chip->play.in_calibration) {
-		dev_err(chip->dev, "calibration in progress, ignore playing constant effect\n");
+	if (chip->play.in_calibration || chip->richtap_playing) {
+		dev_err(chip->dev, "haptics busy, ignore playing constant effect\n");
 		rc = -EBUSY;
 		goto unlock;
 	}
@@ -2640,8 +2640,8 @@ static int haptics_load_periodic_effect(struct haptics_chip *chip,
 	}
 
 	mutex_lock(&chip->play.lock);
-	if (chip->play.in_calibration) {
-		dev_err(chip->dev, "calibration in progress, ignore playing predefined effect\n");
+	if (chip->play.in_calibration || chip->richtap_playing) {
+		dev_err(chip->dev, "haptics busy, ignore playing predefined effect\n");
 		rc = -EBUSY;
 		goto unlock;
 	}
@@ -2769,14 +2769,13 @@ static int haptics_upload_effect(struct input_dev *dev,
 		amplitude = tmp / 0x7fff;
 		dev_dbg(chip->dev, "upload constant effect, length = %dms, amplitude = %#x\n",
 				length_ms, amplitude);
-		schedule_delayed_work(&chip->stop_work, msecs_to_jiffies(length_ms));
-		haptics_load_constant_effect(chip, amplitude);
+		rc = haptics_load_constant_effect(chip, amplitude);
 		if (rc < 0) {
 			dev_err(chip->dev, "set direct play failed, rc=%d\n",
 					rc);
 			return rc;
 		}
-
+		schedule_delayed_work(&chip->stop_work, msecs_to_jiffies(length_ms));
 		break;
 	case FF_PERIODIC:
 		if (effect->u.periodic.waveform != FF_CUSTOM) {
@@ -3510,6 +3509,7 @@ static int richtap_start(struct haptics_chip *chip, u8 *samples,
 	struct fifo_cfg *fifo = chip->custom_effect->fifo;
 	int ret;
 
+	cancel_delayed_work_sync(&chip->stop_work);
 	mutex_lock(&play->lock);
 	if (play->in_calibration || atomic_read(&play->fifo_status.is_busy)) {
 		ret = -EBUSY;
