@@ -8,7 +8,7 @@ static bool secure_state __ro_after_init;
 
 static int __init spacewar_secure_fuse_setup(char *value)
 {
-	return kstrtobool(value, &secure_state);
+	return value ? kstrtobool(value, &secure_state) : -EINVAL;
 }
 early_param("is_secure_fuse", spacewar_secure_fuse_setup);
 
