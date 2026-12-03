@@ -1028,6 +1028,12 @@ source "drivers/leds/flash/Kconfig"
 comment "RGB LED drivers"
 source "drivers/leds/rgb/Kconfig"
 
+config LEDS_AW210XX
+	tristate "Awinic AW210xx LED controller"
+	depends on LEDS_CLASS && I2C
+	help
+	  Enable the AW210xx controller used by the Spacewar Glyph interface.
+
 comment "LED Triggers"
 source "drivers/leds/trigger/Kconfig"
 

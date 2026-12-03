@@ -1,3 +1,4 @@
+#include <linux/gpio/consumer.h>
 /*
  * leds-aw210xx.c
  *
@@ -150,31 +151,16 @@ int general_effect_end = 0;
 
 static int aw210xx_read_device_color(const char *filename, char *buf,  int length)
 {
-	struct file *filep;
-	mm_segment_t old_fs;
-	loff_t pos;
-	int ret = 0;
+	struct file *file;
+	loff_t pos = 0;
+	ssize_t ret;
 
-	filep= filp_open(filename, O_RDONLY, 0);
-	if(IS_ERR(filep))
-	{
-		AW_ERR("open %s err!\n",filename);
-		return 0;
-	}
+	file = filp_open(filename, O_RDONLY, 0);
+	if (IS_ERR(file))
+		return PTR_ERR(file);
 
-	old_fs = get_fs();
-	set_fs(KERNEL_DS);
-
-	pos = 0;
-
-	if(filep->f_op->read){
-		ret = filep->f_op->read(filep, buf, length, &pos);
-	}else{
-		ret = vfs_read(filep, buf, length, &pos);
-	}
-	set_fs(old_fs);
-	filp_close(filep, NULL);
-
+	ret = kernel_read(file, buf, length, &pos);
+	filp_close(file, NULL);
 	return ret;
 }
 
@@ -648,29 +634,25 @@ static int32_t aw210xx_group_gcfg_set(struct aw210xx *aw210xx, bool flag)
 
 static int aw210xx_led_init(struct aw210xx *aw210xx)
 {
-	int ret = 0;
-	int gpio19 = 0;
-	int gpio21 = 0;
-	AW_LOG("enter\n");
+	struct gpio_desc *hwid19, *hwid21;
+	int gpio19 = 0, gpio21 = 0;
 
-	if(gpio_is_valid(355)){
-		ret = devm_gpio_request_one(aw210xx->dev, 355, GPIOF_DIR_IN, "hwidgp19");
-		if(ret){
-			AW_LOG("%s gpio19 already request\n", __func__);
-		}
+	hwid19 = devm_gpiod_get_optional(aw210xx->dev, "hwid19", GPIOD_IN);
+	if (IS_ERR(hwid19))
+		return PTR_ERR(hwid19);
+	hwid21 = devm_gpiod_get_optional(aw210xx->dev, "hwid21", GPIOD_IN);
+	if (IS_ERR(hwid21))
+		return PTR_ERR(hwid21);
 
-		gpio19 = gpio_get_value_cansleep(355);
-		AW_INFO("%s gpio19:%d\n", __func__, gpio19);
+	if (hwid19) {
+		gpio19 = gpiod_get_value_cansleep(hwid19);
+		if (gpio19 < 0)
+			return gpio19;
 	}
-
-	if(gpio_is_valid(357)){
-		ret = devm_gpio_request_one(aw210xx->dev, 357, GPIOF_DIR_IN, "hwidgp19");
-		if(ret){
-			AW_LOG("%s gpio21 already request\n", __func__);
-		}
-
-		gpio21 = gpio_get_value_cansleep(357);
-		AW_INFO("%s gpio21:%d\n", __func__, gpio21);
+	if (hwid21) {
+		gpio21 = gpiod_get_value_cansleep(hwid21);
+		if (gpio21 < 0)
+			return gpio21;
 	}
 
 	/* gpio19,gpio21:00->T0, 01->EVT, 10->DVT, 11->PVT*/
@@ -2301,7 +2283,6 @@ static int aw210xx_parse_led_cdev(struct aw210xx *aw210xx,
 		goto free_class;
 	}
 
-	aw210xx_led_init(aw210xx);
 
 	return 0;
 
@@ -2784,8 +2765,7 @@ static struct miscdevice aw210xx_nf_cdev = {
  * i2c driver
  *
  ******************************************************/
-static int aw210xx_i2c_probe(struct i2c_client *i2c,
-		const struct i2c_device_id *id)
+static int aw210xx_i2c_probe(struct i2c_client *i2c)
 {
 
 	struct aw210xx *aw210xx;
@@ -2837,15 +2817,14 @@ static int aw210xx_i2c_probe(struct i2c_client *i2c,
 		goto err_id;
 	}
 
-	aw210xx_parse_led_cdev(aw210xx, np);
-	if (ret < 0) {
-		AW_ERR("error creating led class dev\n");
-		goto err_sysfs;
-	}
+	ret = aw210xx_led_init(aw210xx);
+	if (ret)
+		goto err_id;
 
 	aw210xx->leds_workqueue = create_singlethread_workqueue("leds_wq");
 	if (!aw210xx->leds_workqueue) {
-		AW_ERR("create leds workqueue fail");
+		ret = -ENOMEM;
+		goto err_id;
 	}else{
 		INIT_WORK(&aw210xx->wired_charging_work, aw210xx_wired_charging_work);
 		INIT_WORK(&aw210xx->wlr_charging_work, aw210xx_wlr_charging_work);
@@ -2858,15 +2837,21 @@ static int aw210xx_i2c_probe(struct i2c_client *i2c,
 	}
 
 	aw210xx->video_workqueue = create_singlethread_workqueue("video_wq");
-	if (!aw210xx->leds_workqueue) {
-		AW_ERR("create video workqueue fail");
+	if (!aw210xx->video_workqueue) {
+		ret = -ENOMEM;
+		goto err_video_queue;
 	}else{
 		INIT_WORK(&aw210xx->video_effect_work, aw210xx_video_effect_work);
 	}
 
+	ret = aw210xx_parse_led_cdev(aw210xx, np);
+	if (ret)
+		goto err_sysfs;
+
 	ret = misc_register(&aw210xx_nf_cdev);
 	if (ret) {
 		AW_ERR("%s: misc_register failed\n", __func__);
+		goto err_misc;
 	}
 
 	device_init_wakeup(aw210xx->dev, true);
@@ -2875,9 +2860,16 @@ static int aw210xx_i2c_probe(struct i2c_client *i2c,
 
 	return 0;
 
+err_misc:
+	sysfs_remove_group(&aw210xx->cdev.dev->kobj, &aw210xx_attribute_group);
+	led_classdev_unregister(&aw210xx->cdev);
+	cancel_work_sync(&aw210xx->brightness_work);
 err_sysfs:
+	destroy_workqueue(aw210xx->video_workqueue);
+err_video_queue:
+	destroy_workqueue(aw210xx->leds_workqueue);
 err_id:
-	devm_gpio_free(&i2c->dev, aw210xx->enable_gpio);
+	aw210xx_hw_enable(aw210xx, false);
 err_gpio_request:
 err_parse_dt:
 	devm_kfree(&i2c->dev, aw210xx);
@@ -2885,19 +2877,18 @@ err_parse_dt:
 	return ret;
 }
 
-static int aw210xx_i2c_remove(struct i2c_client *i2c)
+static void aw210xx_i2c_remove(struct i2c_client *i2c)
 {
 	struct aw210xx *aw210xx = i2c_get_clientdata(i2c);
 
-	AW_LOG("enter\n");
+	misc_deregister(&aw210xx_nf_cdev);
 	sysfs_remove_group(&aw210xx->cdev.dev->kobj, &aw210xx_attribute_group);
 	led_classdev_unregister(&aw210xx->cdev);
-	if (gpio_is_valid(aw210xx->enable_gpio))
-		devm_gpio_free(&i2c->dev, aw210xx->enable_gpio);
-	devm_kfree(&i2c->dev, aw210xx);
-	aw210xx = NULL;
-
-	return 0;
+	cancel_work_sync(&aw210xx->brightness_work);
+	destroy_workqueue(aw210xx->video_workqueue);
+	destroy_workqueue(aw210xx->leds_workqueue);
+	device_init_wakeup(aw210xx->dev, false);
+	aw210xx_hw_enable(aw210xx, false);
 }
 
 static const struct i2c_device_id aw210xx_i2c_id[] = {

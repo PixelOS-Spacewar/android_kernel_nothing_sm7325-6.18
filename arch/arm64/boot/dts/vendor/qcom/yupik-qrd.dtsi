@@ -1359,6 +1359,8 @@
 		compatible = "awinic,aw210xx_led";
 		reg = <0x20>;
 		enable-gpio = <&tlmm 18 0x00>;
+		hwid19-gpios = <&tlmm 19 GPIO_ACTIVE_HIGH>;
+		hwid21-gpios = <&tlmm 21 GPIO_ACTIVE_HIGH>;
 		global_current = <0x20>;
 		osc_clk = <1>;
 		br_res = <3>;

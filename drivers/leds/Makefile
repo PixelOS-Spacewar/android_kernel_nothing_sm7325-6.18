@@ -129,3 +129,5 @@ obj-y					+= simatic/
 # tundra (from seventeen-6.1)
 obj-$(CONFIG_LEDS_QTI_FLASH)		+= leds-qti-flash.o
 obj-$(CONFIG_LEDS_QTI_TRI_LED)		+= leds-qti-tri-led.o
+
+obj-$(CONFIG_LEDS_AW210XX) += leds_aw210xx.o
