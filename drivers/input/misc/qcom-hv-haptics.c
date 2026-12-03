@@ -3681,6 +3681,10 @@ static long richtap_ioctl(struct file *file, unsigned int cmd, unsigned long arg
 		break;
 	case RICHTAP_STREAM:
 		richtap_stop(rt);
+		for (int i = 0; i < RICHTAP_SLOTS; i++) {
+			WRITE_ONCE(rt->ring[i].length, 0);
+			smp_store_release(&rt->ring[i].status, RICHTAP_INVALID);
+		}
 		rt->stream_deadline = jiffies + msecs_to_jiffies(100);
 		rt->stream_pending = true;
 		schedule_delayed_work(&rt->stream_work, 0);
