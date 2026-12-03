@@ -130,7 +130,6 @@ struct fts_ts_platform_data {
     u32 irq_gpio;
     u32 irq_gpio_flags;
     u32 reset_gpio;
-    u32 reset_gpio_flags;
     bool have_key;
     u32 key_number;
     u32 keys[FTS_MAX_KEYS];
@@ -251,11 +250,8 @@ struct fts_ts_data {
     struct pinctrl_state *pins_suspend;
     struct pinctrl_state *pins_release;
 #endif
-#if defined(CONFIG_FB) || defined(CONFIG_DRM)
-    struct notifier_block fb_notif;
-#elif defined(CONFIG_HAS_EARLYSUSPEND)
-    struct early_suspend early_suspend;
-#endif
+    struct drm_panel *panel;
+    void *panel_cookie;
     int single_tap_pressed;
 };
 

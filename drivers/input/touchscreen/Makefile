@@ -124,3 +124,5 @@ obj-$(CONFIG_TOUCHSCREEN_HIMAX_HX83112B)	+= himax_hx83112b.o
 # tundra (from seventeen-6.1)
 obj-$(CONFIG_INPUT_TOUCHSCREEN_MMI)	+= touchscreen_mmi/
 obj-$(CONFIG_TOUCHSCREEN_GOODIX_BRL)	+= goodix_berlin_mmi/
+
+obj-$(CONFIG_TOUCHSCREEN_FTS) += focaltech_touch/
