@@ -1264,10 +1264,12 @@
 		focaltech,trusted-touch-spi-irq = <601>;
 		focaltech,trusted-touch-io-bases = <0xf134000 0xf135000 0xf136000 0xf137000 0xf169000 0xf151000 0xa94000 0x00a10000>;
 		focaltech,trusted-touch-io-sizes = <0x1000 0x1000 0x1000 0x1000 0x1000 0x1000 0x1000 0x4000>;
-		panel = <&dsi_rm692e5_visionox_amoled_120hz_cmd>;
+		panel = <&dsi_rm692e5_visionox_amoled_120hz_cmd>,
+			<&dsi_nt37701a_visionox_amoled_60hz_cmd>;
 	};
 
 	goodix-berlin@0 {
+		status = "disabled";
 		compatible = "goodix,gt9916S";
 		reg = <0>;
 		spi-max-frequency = <1000000>;
@@ -1319,7 +1321,8 @@
 		fp-gpio-power = <&tlmm 2 0x00>;
 		fp-gpio-irq = <&tlmm 34 0x00>;
 		fp-gpio-reset = <&tlmm 61 0x00>;
-		panel = <&dsi_rm692e5_visionox_amoled_120hz_cmd>;
+		panel = <&dsi_rm692e5_visionox_amoled_120hz_cmd>,
+			<&dsi_nt37701a_visionox_amoled_60hz_cmd>;
 		status = "okay";
 	};
 

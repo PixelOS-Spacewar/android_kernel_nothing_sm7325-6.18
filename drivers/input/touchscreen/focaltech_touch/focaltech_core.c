@@ -1448,21 +1448,20 @@ static int fts_parse_dt(struct device *dev, struct fts_ts_platform_data *pdata)
 
     ret = fts_get_dt_coords(dev, "focaltech,display-coords", pdata);
     if (ret < 0)
-        FTS_ERROR("Unable to get display-coords");
+        return ret;
 
     /* key */
     pdata->have_key = of_property_read_bool(np, "focaltech,have-key");
     if (pdata->have_key) {
         ret = of_property_read_u32(np, "focaltech,key-number", &pdata->key_number);
         if (ret < 0)
-            FTS_ERROR("Key number undefined!");
+            return ret;
+        pdata->key_number = min_t(u32, pdata->key_number, FTS_MAX_KEYS);
 
         ret = of_property_read_u32_array(np, "focaltech,keys",
                                          pdata->keys, pdata->key_number);
         if (ret < 0)
             FTS_ERROR("Keys undefined!");
-        else if (pdata->key_number > FTS_MAX_KEYS)
-            pdata->key_number = FTS_MAX_KEYS;
 
         ret = of_property_read_u32_array(np, "focaltech,key-x-coords",
                                          pdata->key_x_coords,
@@ -1488,11 +1487,11 @@ static int fts_parse_dt(struct device *dev, struct fts_ts_platform_data *pdata)
     /* reset, irq gpio info */
     pdata->reset_gpio = of_get_named_gpio(np, "focaltech,reset-gpio", 0);
     if (pdata->reset_gpio < 0)
-        FTS_ERROR("Unable to get reset_gpio");
+        return pdata->reset_gpio;
 
     pdata->irq_gpio = of_get_named_gpio(np, "focaltech,irq-gpio", 0);
     if (pdata->irq_gpio < 0)
-        FTS_ERROR("Unable to get irq_gpio");
+        return pdata->irq_gpio;
 
     ret = of_property_read_u32(np, "focaltech,max-touch-number", &temp_val);
     if (ret < 0) {
@@ -1561,9 +1560,10 @@ static int fts_ts_probe_entry(struct fts_ts_data *ts_data)
 
     if (ts_data->dev->of_node) {
         ret = fts_parse_dt(ts_data->dev, ts_data->pdata);
-        if (ret)
-            FTS_ERROR("device-tree parse fail");
-
+        if (ret) {
+            kfree(ts_data->pdata);
+            return ret;
+        }
     } else {
         if (ts_data->dev->platform_data) {
             memcpy(ts_data->pdata, ts_data->dev->platform_data, pdata_size);
@@ -1899,17 +1899,25 @@ static void gesture_work_func(struct work_struct *work)
 static int fts_ts_probe(struct spi_device *spi)
 {
     struct device_node *panel_node;
-    struct drm_panel *panel;
-    int ret = 0;
-    struct fts_ts_data *ts_data = NULL;
+    struct drm_panel *panel = ERR_PTR(-EPROBE_DEFER);
+    struct fts_ts_data *ts_data;
+    int count, i, ret;
 
-    panel_node = of_parse_phandle(spi->dev.of_node, "panel", 0);
-    if (!panel_node)
+    count = of_count_phandle_with_args(spi->dev.of_node, "panel", NULL);
+    if (count <= 0)
         return -ENODEV;
-    panel = of_drm_find_panel(panel_node);
-    of_node_put(panel_node);
+
+    for (i = 0; i < count; i++) {
+        panel_node = of_parse_phandle(spi->dev.of_node, "panel", i);
+        if (!panel_node)
+            continue;
+        panel = of_drm_find_panel(panel_node);
+        of_node_put(panel_node);
+        if (!IS_ERR(panel))
+            break;
+    }
     if (IS_ERR(panel))
-        return PTR_ERR(panel);
+        return dev_err_probe(&spi->dev, -EPROBE_DEFER, "Waiting for display panel\n");
 
     FTS_INFO("Touch Screen(SPI BUS) driver prboe...");
     spi->mode = SPI_MODE_0;
@@ -1936,14 +1944,16 @@ static int fts_ts_probe(struct spi_device *spi)
     ts_data->bus_type = BUS_TYPE_SPI_V2;
     spi_set_drvdata(spi, ts_data);
 
+    INIT_DELAYED_WORK(&ts_data->gesture_work, gesture_work_func);
+    device_init_wakeup(ts_data->dev, true);
     ret = fts_ts_probe_entry(ts_data);
     if (ret) {
-        FTS_ERROR("Touch Screen(SPI BUS) driver probe fail");
-        kfree_safe(ts_data);
+        device_init_wakeup(ts_data->dev, false);
+        fts_data = NULL;
+        spi_set_drvdata(spi, NULL);
+        kfree(ts_data);
         return ret;
     }
-    device_init_wakeup(ts_data->dev,true);
-    INIT_DELAYED_WORK(&ts_data->gesture_work, gesture_work_func);
     FTS_INFO("Touch Screen(SPI BUS) driver prboe successfully");
     return 0;
 }
