@@ -6,16 +6,19 @@
 # interconnects etc. by those numbers.
 # Base DTBs (go into vendor_boot) and the board overlays (go into dtbo).
 # ABL picks the base by qcom,msm-id and the overlay by qcom,msm-id/board-id.
+ifeq ($(CONFIG_ARCH_SPACEWAR),y)
+dtb-y += yupik.dtb \
+	yupik-qrd-overlay.dtbo \
+	yupik-qrd-pm7250b-overlay.dtbo
+else
 dtb-$(CONFIG_ARCH_QCOM) += lahaina-moto-base-v2.1.dtb \
 	lahaina-moto-base.dtb \
 	lahaina-tundra-evb-overlay.dtbo \
 	lahaina-tundra-dvt1-overlay.dtbo \
 	lahaina-tundra-dvt2-overlay.dtbo \
 	yupik-moto-base.dtb \
-	yupik-dubai-evb-overlay.dtbo \
-	yupik.dtb \
-	yupik-qrd-overlay.dtbo \
-	yupik-qrd-pm7250b-overlay.dtbo
+	yupik-dubai-evb-overlay.dtbo
+endif
 
 DTC_FLAGS += -@
 DTC_INCLUDE := $(src)/include
